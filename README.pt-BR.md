@@ -17,8 +17,8 @@ seletor. Linhas de comando e IDs de sessão estão mascarados nestes prints.
 
 Os números abaixo são os padrões; cada um deles é uma configuração (veja [Configurações](#configurações)).
 
-- **2 vagas**, contando o runner self-hosted do GitHub (`Runner.Worker` vivo = 1 vaga, a menos que o job dele tenha ticket: aí só o ticket conta, e
-  conta 0 no Mac se o ticket estiver na máquina de build). O runner nunca
+- **2 vagas**, contando o runner self-hosted do GitHub (cada `Runner.Worker` vivo = 1 vaga e 1 reserva de memória própria, então dois runners no mesmo Mac contam 2, a menos que o job dele tenha ticket: aí só o ticket conta, e
+  conta 0 no Mac se o ticket estiver na máquina de build). O `gq status` mostra `runner=<jobs>` ou `idle`. O runner nunca
   espera: se chega com 2 builds locais rodando, fica 3 até um terminar, e ninguém novo entra.
 - **FIFO estrito**: só o primeiro da fila pode entrar.
 - **Sem teto fixo**: as 2 primeiras vagas entram livres. Cada build acima delas entra um por vez, e só se:

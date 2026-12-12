@@ -200,7 +200,7 @@ def status_lines(v):
     m, vm = v["memory"], v.get("vm")
     lines = [f"slots {v['used']} in use (base {v.get('base_slots')}, max {v.get('max_slots') or 'off'}, "
              f"avail {v.get('avail_gb')} GB, reserved {v.get('reserve_gb')} GB, "
-             f"swap +{v.get('swap_growth_gb')} GB/{v.get('swap_window_s')}s)  runner={'busy' if v['counts'].get('runner') else 'idle'}  "
+             f"swap +{v.get('swap_growth_gb')} GB/{v.get('swap_window_s')}s)  runner={v['counts'].get('runner') or 'idle'}  "
              f"enforce={'on' if v['enforce'] else 'off'}  pressure={m['pressure']}  free={m['free_pct']}%  "
              f"swap={m['swap_used_gb']}/{m['swap_total_gb']} GB"]
     if vm:

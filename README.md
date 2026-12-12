@@ -17,8 +17,9 @@ made in its selector. Command lines and agent names are masked in these screensh
 
 The numbers below are the defaults; every one of them is a setting (see [Settings](#settings)).
 
-- **2 slots**, counting the GitHub self-hosted runner (a live `Runner.Worker` = 1 slot, unless its job holds a
-  ticket: then only the ticket counts, and it counts 0 on the Mac when the ticket is on the build machine). The runner never
+- **2 slots**, counting the GitHub self-hosted runner (each live `Runner.Worker` = 1 slot and 1 memory reserve of its own, so two runners on one Mac count 2, unless its job holds a
+  ticket: then only the ticket counts, and it counts 0 on the Mac when the ticket is on the build machine). `gq status` shows
+  `runner=<jobs>` or `idle`. The runner never
   waits: if it arrives with 2 local builds running, the count goes to 3 until one ends, and nobody new gets in.
 - **Strict FIFO**: only the head of the queue may start.
 - **No fixed ceiling**: the first 2 slots enter freely. Every build above them enters one at a time, and
