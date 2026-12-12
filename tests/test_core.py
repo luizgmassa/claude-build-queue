@@ -564,6 +564,7 @@ def scan_until(wanted, timeout=10):
     return scanned
 
 
+@unittest.skipIf(os.name == "nt", "bash exec -a cannot rename a process on Windows")
 class RealRunnerProcesses(unittest.TestCase):
     """Two real processes named like runner jobs, through the server's process scan: each gets its own slot and reserve."""
 
