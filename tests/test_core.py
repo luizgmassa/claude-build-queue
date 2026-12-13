@@ -3,6 +3,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -232,6 +233,22 @@ class RunnerSlot(unittest.TestCase):
         other = P(302, 101, "python3 /u/.local/bin/gq run -- ./gradlew x", CLAUDE_PID=100)  # an agent's, not the job's
         remote_ticket = core.Ticket(id=1, pid=302, state="granted", created=0, remote=True, dest="vm")
         self.assertEqual(tick(world(runner, other), [remote_ticket]).used, 1)
+
+    def test_two_runner_jobs_count_two_slots_and_two_reserves(self):
+        one, two = P(300, 1, self.RUNNER), P(310, 1, self.RUNNER)
+        one_job = tick(world(one))
+        both = tick(world(one, two), rss_gb={"w300": 1.0, "w310": 1.0})
+        self.assertEqual((one_job.used, both.used), (1, 2))
+        self.assertEqual((one_job.counts["runner"], both.counts["runner"]), (1, 2))
+        self.assertGreater(both.reserve_gb, one_job.reserve_gb)
+
+    def test_a_job_with_a_ticket_leaves_the_other_one_counted(self):
+        one, step = P(300, 1, self.RUNNER), P(301, 300, "/bin/bash -e step.sh")
+        gq = P(302, 301, "python3 /u/.local/bin/gq run -- ./gradlew x", GITHUB_ACTIONS="true")
+        two = P(310, 1, self.RUNNER)
+        t = core.Ticket(id=1, pid=302, state="granted", created=0, remote=True, dest="vm")
+        pl = tick(world(one, step, gq, two), [t])
+        self.assertEqual((pl.used, pl.counts["runner"]), (1, 2))  # only job two takes a Mac slot; the ticket is on the VM
 
 
 class Cleanup(unittest.TestCase):
@@ -525,6 +542,46 @@ class ExtraSlots(unittest.TestCase):
         self.assertEqual(core.estimate_gb("gradle-lint", {}), 3.0)
         peaks = {"gradle-lint": [9.0, 1.0, 2.0, 1.5, 1.2, 1.1]}  # 9.0 left the 5-run window
         self.assertEqual(core.estimate_gb("gradle-lint", peaks), 2.0)
+
+
+def start_fake_runner_workers(test, count):
+    """Start `count` real processes named like runner jobs; the test's cleanup kills them."""
+    import subprocess
+    fakes = [subprocess.Popen(["bash", "-c", "exec -a /Users/u/actions-runner/r/bin/Runner.Worker sleep 30"])
+             for _ in range(count)]
+    test.addCleanup(lambda: [(f.kill(), f.wait()) for f in fakes])
+    return {f.pid for f in fakes}
+
+
+def scan_until(wanted, timeout=10):
+    """The server's process scan, retried until every pid in `wanted` shows up or `timeout` seconds pass."""
+    from bq import system
+    deadline = time.time() + timeout
+    scanned = system.snapshot_procs()
+    while not wanted <= set(scanned) and time.time() < deadline:
+        time.sleep(0.1)
+        scanned = system.snapshot_procs()
+    return scanned
+
+
+@unittest.skipIf(os.name == "nt", "bash exec -a cannot rename a process on Windows")
+class RealRunnerProcesses(unittest.TestCase):
+    """Two real processes named like runner jobs, through the server's process scan: each gets its own slot and reserve."""
+
+    def test_two_runner_workers_count_two_slots_and_two_w_pid_reserves(self):
+        from bq import server
+        wanted = start_fake_runner_workers(self, 2)
+        scanned = scan_until(wanted)
+        procs = world(*[scanned[pid] for pid in wanted])
+        core.classify(procs)  # sets each process's kind, as the server's tick does right after the scan
+        workers = {p.pid for p in procs.values() if p.kind == "runner_worker"}
+        self.assertEqual(workers, wanted)
+        trees = {f"w{w}": server.tree_pids({w}, procs, {}, {}) for w in workers}
+        rss = {k: server.rss_gb(v, procs) for k, v in trees.items()}
+        self.assertEqual(set(rss), {f"w{pid}" for pid in wanted})
+        pl = tick(procs, rss_gb=rss)
+        self.assertEqual((pl.used, pl.counts["runner"]), (2, 2))
+        self.assertGreater(pl.reserve_gb, tick(world(*[scanned[min(wanted)]]), rss_gb={f"w{min(wanted)}": 0.0}).reserve_gb)
 
 
 class TicketMemory(unittest.TestCase):

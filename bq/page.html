@@ -784,7 +784,7 @@ function render(v) {
   document.getElementById("cards").innerHTML = [[
     ["card.slots", T("card.slots_val", { used: v.used, base: v.base_slots, max: v.max_slots ?? T("card.max_off") }),
       v.used >= v.base_slots ? "warn" : "ok", "", "", true],
-    ["card.runner", T(v.counts.runner ? "card.busy" : "card.idle"), v.counts.runner ? "warn" : "ok", "",
+    ["card.runner", v.counts.runner ? String(v.counts.runner) : T("card.idle"), v.counts.runner ? "warn" : "ok", "",
       v.counts.runner && v.runner_load ? tip("tip.runner", v.runner_load) : ""],
     ["card.cleanup", T(v.enforce ? "card.cleanup_on" : "card.cleanup_dry"), v.enforce ? "ok" : "warn"],
     ["card.pressure", T(pl), pc],

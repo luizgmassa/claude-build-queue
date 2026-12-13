@@ -184,6 +184,13 @@ def has_local_task(tasks, local_tasks):
     return any(lt in t.lower() for t in tasks for lt in local)
 
 
+def runner_dir(top):
+    """The runner's own folder name for a checkout under `.../actions-runner/<name>/_work/...`, else nothing: two runners
+    on one Mac check the same repository out under the same name, and must not share a remote directory."""
+    parts = top.parts
+    return (parts[parts.index("actions-runner") + 1],) if "actions-runner" in parts[:-2] and "_work" in parts else ()
+
+
 def job(cmd, cfg, cwd):
     """The remote run of an eligible command, None otherwise."""
     args = gradle_args(cmd)
@@ -197,7 +204,7 @@ def job(cmd, cfg, cwd):
     here = Path(cwd).resolve()
     if not all((here / d).resolve().is_relative_to(top) for d in dirs):
         return None
-    dest = posixpath.join(remote_root(cfg["root"]), repo, top.name)
+    dest = posixpath.join(remote_root(cfg["root"]), repo, *runner_dir(top), top.name)
     rel = here.relative_to(top).as_posix()
     return Job(cfg, cmd, top, dest, dest if rel == "." else posixpath.join(dest, rel))
 

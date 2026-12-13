@@ -470,7 +470,7 @@ def plan(procs, roots, tickets, *, snapshot_ts, now, pressure, busy_daemons, idl
     workers = [p for p in procs.values() if p.kind == "runner_worker"]
     out.runner_busy = bool(workers)
     ticketed = {a.pid for t in live for a in ancestors(t.pid, procs)}  # a job's own ticket counts for it
-    runner_counted = any(w.pid not in ticketed for w in workers)
+    uncounted = [w for w in workers if w.pid not in ticketed]  # one slot and one reserve per runner job
     nonagent = [r for r in roots if r.owner == "nonagent"]
     unqueued = []
     for r in roots:
@@ -516,17 +516,17 @@ def plan(procs, roots, tickets, *, snapshot_ts, now, pressure, busy_daemons, idl
         out.kills.append((p.pid, msg("kill.idle_daemon")))
         killed_daemon = True
 
-    out.used = int(runner_counted) + local_active
+    out.used = len(uncounted) + local_active
     default = ("other", DEFAULT_GB["other"])
     runs = [(remaining.get(f"t{t.id}", estimates.get(t.id, default)[1]), rss_gb.get(f"t{t.id}", 0.0)) for t in mac_granted]
     runs += [(remaining.get(f"p{r.pid}", estimate_gb(command_type(r.args), peaks)), rss_gb.get(f"p{r.pid}", 0.0))
              for r in nonagent + unqueued]
-    if runner_counted:
-        runs.append((estimate_gb(RUNNER_CTYPE, peaks), rss_gb.get("runner", 0.0)))
+    for w in uncounted:  # the server measures each job as `w<pid>`; a lone `runner` figure covers a single job
+        runs.append((estimate_gb(RUNNER_CTYPE, peaks), rss_gb.get(f"w{w.pid}", rss_gb.get("runner", 0.0) / len(uncounted))))
     reserve = peak_reserve_gb(runs)
     out.outside = [r.pid for r in nonagent + unqueued]
     out.counts = {"granted": len(granted), "nonagent": len(nonagent), "unqueued": len(unqueued),
-                  "runner": int(out.runner_busy), "local_active": local_active}
+                  "runner": len(workers), "local_active": local_active}
     waiting = sorted((t for t in live if t.state == "waiting"), key=lambda t: t.id)
     used = out.used
     full_at = None  # index of the first waiting ticket the Mac cannot take

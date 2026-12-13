@@ -512,6 +512,7 @@ class Queue:
         trees = {f"p{r.pid}": tree_pids({r.pid}, procs, serving, kotlin_of) for r in roots}
         workers = {p.pid for p in procs.values() if p.kind == "runner_worker"}
         trees["runner"] = tree_pids(workers, procs, serving, kotlin_of)
+        trees.update({f"w{w}": tree_pids({w}, procs, serving, kotlin_of) for w in workers})
         devices = core.device_roots(procs)
         on_device = {x for d in devices for x in (d.pid, *core.descendants(d.pid, procs))}
         jobs = {w: tree_pids({w}, procs, serving, kotlin_of) - on_device for w in workers}  # an emulator has its own row

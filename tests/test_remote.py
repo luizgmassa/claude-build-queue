@@ -209,6 +209,20 @@ class Eligibility(RemoteBase):
         self.assertEqual((self.shell.popened, self.lines), ([], []))
         self.assertNotIn("probe", self.shell.names())
 
+    def test_two_runners_get_two_destinations(self):
+        self.configure(CONFIG)
+        cfg = remote.config(self.lines.append)
+        dests = []
+        for name in ("health-hub-mac", "health-hub-mac-2"):
+            top = self.tmp / "actions-runner" / name / "_work" / "evolvai" / "evolvai"
+            top.mkdir(parents=True)
+            self.use_shell()
+            self.shell.top = top
+            dests.append(remote.job(["./gradlew", "check"], cfg, str(top)).dest)
+        self.assertEqual([d.split("/")[-2] for d in dests], ["health-hub-mac", "health-hub-mac-2"])
+        self.assertNotEqual(dests[0], dests[1])
+        self.assertEqual(remote.runner_dir(Path("/u/wt/evolvai")), ())  # a session worktree keeps the old destination
+
     def test_custom_local_tasks_replace_the_default(self):
         self.configure({**CONFIG, "local_tasks": ["detekt"]})
         self.assertIsNone(self.run_remote(["./gradlew", ":shared:DETEKT"]))
