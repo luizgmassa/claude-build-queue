@@ -340,6 +340,15 @@ class Cleanup(unittest.TestCase):
         pl = tick(procs, busy={700})
         self.assertEqual(pl.kills, [(712, core.msg("kill.loose_worker"))])
 
+    def test_worker_of_a_testkit_build_is_not_loose(self):
+        # GradleRunner starts a daemon under the outer build's test worker; that inner daemon is relabelled `java`.
+        worker = "/jdk/bin/java worker.org.gradle.process.internal.worker.GradleWorkerMain"
+        procs = world(P(700, 1, DAEMON, CLAUDE_PID=100), P(710, 700, worker, CLAUDE_PID=100),
+                      P(720, 710, DAEMON, CLAUDE_PID=100), P(730, 720, worker, CLAUDE_PID=100))
+        pl = tick(procs, busy={700})
+        self.assertEqual(procs[720].kind, "java")
+        self.assertEqual(pl.kills, [])
+
 
 class CrossPlatform(unittest.TestCase):
     def test_exe_name_drops_directory_case_and_windows_extension(self):

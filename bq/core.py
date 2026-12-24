@@ -100,7 +100,7 @@ AGENT_EXEC_KINDS = {"gradle_client", "xcodebuild", "pod", "uv_run", "kotlinc", "
 NONAGENT_EXEC_KINDS = {"gradle_client", "xcodebuild", "pod"}
 # Processes below these belong to a build already accounted for; they are never roots.
 INFRA_KINDS = {"gradle_daemon", "kotlin_daemon", "gradle_worker"}
-# A worker under anything else lost its parent: init, a Linux subreaper, or a reused Windows pid adopted it.
+# A worker with none of these above it lost its parent: init, a Linux subreaper, or a reused Windows pid adopted it.
 WORKER_PARENTS = INFRA_KINDS | {"gradle_client"}
 # Non-JVM toolchain runs (kind = command type). The hook queues them; the server only kills them once their
 # agent died, because an unqueued `make` under `pip install` or `brew install` is no reason to fail that install.
@@ -495,7 +495,7 @@ def plan(procs, roots, tickets, *, snapshot_ts, now, pressure, busy_daemons, idl
                 and not any(a.kind in AGENT_EXEC_KINDS | TOOLCHAIN_KINDS | INFRA_KINDS | {"gq"}
                             for a in ancestors(p.pid, procs)):  # top of its tree; a daemon's tasks die with it
             out.kills.append((p.pid, msg("kill.orphan", pid=cp)))
-        elif p.kind == "gradle_worker" and getattr(procs.get(p.ppid), "kind", None) not in WORKER_PARENTS \
+        elif p.kind == "gradle_worker" and not any(a.kind in WORKER_PARENTS for a in ancestors(p.pid, procs)) \
                 or p.kind == "compiler" and parent_gone(p, procs):
             out.kills.append((p.pid, msg("kill.loose_worker")))
 
