@@ -295,7 +295,7 @@
   "cfg.group.estimates": "Starting estimates",
   "cfg.group.server": "Server",
   "cfg.base_slots": "Builds that always run together",
-  "cfg.base_slots.help": "These start without any memory check. The GitHub runner counts as one, unless its job holds a ticket: then only the ticket counts (0 here when it runs on the build machine).",
+  "cfg.base_slots.help": "These start without any memory check. A GitHub runner job counts only by its builds. An emulator or simulator started outside a ticket counts as one.",
   "cfg.max": "Most builds at once",
   "cfg.max.help": "Above the base, each build waits for free memory. A cap stops at this number even with memory left.",
   "cfg.headroom_gb": "Headroom (GB)",
@@ -308,8 +308,6 @@
   "cfg.swap_window_s.help": "The period the swap growth is measured over.",
   "cfg.peak_history": "Peaks remembered",
   "cfg.peak_history.help": "A command type's estimate is the largest peak of its last N runs.",
-  "cfg.runner_ctype": "Runner's command type",
-  "cfg.runner_ctype.help": "The GitHub runner reserves memory by this type's estimate.",
   "cfg.call_window_s": "Hook to gq window (s)",
   "cfg.call_window_s.help": "A gq run reaches the server within this long after the hook saw its Bash call. It labels subagents.",
   "cfg.block_pressure": "macOS: stop at",
@@ -333,7 +331,7 @@
   "cfg.protected_paths": "Protected paths",
   "cfg.protected_paths.help": "One per line. A process whose command line contains one is never touched, such as a local backend.",
   "cfg.runner_markers": "Runner markers",
-  "cfg.runner_markers.help": "One per line. A process whose command line contains one belongs to the CI runner: never killed, and it takes a slot.",
+  "cfg.runner_markers.help": "One per line. A process whose command line contains one belongs to the CI runner: never killed, and its builds take slots.",
   "cfg.default_gb": "Estimate per command type (GB)",
   "cfg.default_gb.help": "Used until a command type has measured peaks.",
   "cfg.port": "Port",
@@ -529,7 +527,7 @@
   "cfg.group.estimates": "Estimativas iniciais",
   "cfg.group.server": "Servidor",
   "cfg.base_slots": "Builds que sempre rodam juntos",
-  "cfg.base_slots.help": "Entram sem nenhuma checagem de memória. O runner do GitHub conta como um, a menos que o job dele tenha ticket: aí só o ticket conta (0 aqui se rodar na máquina de build).",
+  "cfg.base_slots.help": "Entram sem nenhuma checagem de memória. Um job do runner do GitHub conta só pelos builds dele. Um emulador ou simulador ligado fora de um ticket conta como um.",
   "cfg.max": "Máximo de builds ao mesmo tempo",
   "cfg.max.help": "Acima da base, cada build espera memória livre. Um teto para neste número mesmo sobrando memória.",
   "cfg.headroom_gb": "Folga (GB)",
@@ -542,8 +540,6 @@
   "cfg.swap_window_s.help": "Período em que o crescimento do swap é medido.",
   "cfg.peak_history": "Picos lembrados",
   "cfg.peak_history.help": "A estimativa de um tipo de comando é o maior pico das suas últimas N execuções.",
-  "cfg.runner_ctype": "Tipo de comando do runner",
-  "cfg.runner_ctype.help": "O runner do GitHub reserva memória pela estimativa deste tipo.",
   "cfg.call_window_s": "Janela do gancho ao gq (s)",
   "cfg.call_window_s.help": "Um gq run chega ao servidor até este tempo depois de o gancho ver a chamada Bash. Serve para rotular subagentes.",
   "cfg.block_pressure": "macOS: parar em",
@@ -567,7 +563,7 @@
   "cfg.protected_paths": "Caminhos protegidos",
   "cfg.protected_paths.help": "Um por linha. Processo cuja linha de comando contém um deles nunca é tocado, como um backend local.",
   "cfg.runner_markers": "Marcadores do runner",
-  "cfg.runner_markers.help": "Um por linha. Processo cuja linha de comando contém um deles é do runner de CI: nunca é morto e ocupa uma vaga.",
+  "cfg.runner_markers.help": "Um por linha. Processo cuja linha de comando contém um deles é do runner de CI: nunca é morto, e os builds dele ocupam vagas.",
   "cfg.default_gb": "Estimativa por tipo de comando (GB)",
   "cfg.default_gb.help": "Usada até o tipo de comando ter picos medidos.",
   "cfg.port": "Porta",
@@ -802,10 +798,10 @@ function render(v) {
   const blocked = v.blocked_msg || v.blocked;  // blocked_msg carries the key; blocked is the English text gq prints
   document.getElementById("blocked").textContent = blocked ? T("queue_stopped", { why: tr(blocked) }) : "";
 
-  const outsideRows = (v.outside.builds || []).map(b => ({ ...b, outside: true }));
-  // a ticket, an emulator or a simulator: who uses it is a session (agent link) or a runner job (its name)
+  // a build, a ticket, an emulator or a simulator: who uses it is a session (agent link) or a runner job (its name)
   const byRunner = r => r.runner_name == null ? r
     : { ...r, agent: [T("card.runner"), r.runner_name].filter(Boolean).join(" · ") };
+  const outsideRows = (v.outside.builds || []).map(b => ({ ...byRunner(b), outside: true }));
   const runnerRows = (v.runners || []).map(r => ({ ...byRunner(r), runner: true }));
   const deviceRows = (v.devices || []).map(byRunner);
   const tickets = v.tickets.map(byRunner);
@@ -928,7 +924,6 @@ function control(spec) {
     <input type="number" data-k="${k}"${lim} step="1">`;
   if (spec.kind === "choice") return `<select data-k="${k}">${spec.choices.map(c =>
     `<option value="${c}">${esc(T(`cfg.${k}.${c}`, null, String(c)))}</option>`).join("")}</select>`;
-  if (spec.kind === "ctype") return `<select data-k="${k}">${cfg.ctypes.map(c => `<option>${esc(c)}</option>`).join("")}</select>`;
   if (spec.kind === "list") return `<textarea data-k="${k}" rows="3" spellcheck="false"></textarea>`;
   return `<div class="gb">${cfg.ctypes.map(c => `<label title="${esc(T("cfg.default", { v: cfg.defaults[k][c] }))}">${esc(c)}
     <input type="number" data-k="${k}" data-sub="${c}"${lim} step="any"></label>`).join("")}</div>`;

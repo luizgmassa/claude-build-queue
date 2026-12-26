@@ -17,10 +17,13 @@ made in its selector. Command lines and agent names are masked in these screensh
 
 The numbers below are the defaults; every one of them is a setting (see [Settings](#settings)).
 
-- **2 slots**, counting the GitHub self-hosted runner (each live `Runner.Worker` = 1 slot and 1 memory reserve of its own, so two runners on one Mac count 2, unless its job holds a
-  ticket: then only the ticket counts, and it counts 0 on the Mac when the ticket is on the build machine). `gq status` shows
-  `runner=<jobs>` or `idle`. The runner never
-  waits: if it arrives with 2 local builds running, the count goes to 3 until one ends, and nobody new gets in.
+- **2 slots**, shared by agents, GitHub self-hosted runners, builds outside an agent, and emulators. A runner job
+  takes no slot by itself: each heavy step waits in line with `gq run` (see [GitHub runners](#github-runners)). A
+  heavy step written without `gq` starts at once, but it takes a slot, reserves the memory of its type and shows as
+  `NO SLOT` on the page. `gq status` shows `runner=<jobs>` or `idle`.
+- **Emulators and simulators**: each Android emulator or iOS simulator running outside a ticket takes one slot, so an
+  open one leaves one base slot free. One that a ticket's build started, or names in a command line, counts only as
+  that ticket.
 - **Strict FIFO**: only the head of the queue may start.
 - **No fixed ceiling**: the first 2 slots enter freely. Every build above them enters one at a time, and
   only if: memory pressure is not critical; swap did not grow by 0.5 GB or more in the last 60 s; 30 s have
@@ -34,8 +37,8 @@ The numbers below are the defaults; every one of them is a setting (see [Setting
   instead of its estimate, the mean of the most memory each of its last 3 runs still used from that second on,
   minus its current memory: once past the last peak, the reserve drops and the queue moves. A run already over
   at that second counts 0. Tickets that exit 0 and builds without a ticket keep their curve, when measured from
-  their start. Queued builds, the runner (by the `gradle-check` estimate) and builds without a ticket (agent
-  builds without a slot, builds outside an agent, by their command type) all reserve. When a signal turns bad,
+  their start. Queued builds and builds without a ticket (of an
+  agent, of a runner step, outside both, by their command type) all reserve; an emulator reserves nothing. When a signal turns bad,
   nothing is killed: extra entries stop until it clears. `gq config max N` caps the slots at N (at least the base slots);
   `gq config max off`, the default, removes the cap.
 - **Estimate per command type** (`gradle-check`, `gradle-backend`, `gradle-ios`, `gradle-test`,
@@ -98,6 +101,24 @@ The global `PreToolUse` hook (`bq/hook.py`) denies every Bash call that runs the
 
 `gq status` prints the slots, memory, why the queue is stopped, and the open tickets; `(ended)` marks a ticket
 whose agent has died. `gq`, the hook and the server log speak English; only the page is translated.
+
+## GitHub runners
+
+On the runner's machine, prefix every heavy step with `gq run --`: it waits its turn, may go to the build machine and
+frees the slot at its end. The hook does not see workflows, so nothing forces the prefix on a new step.
+
+A step that cannot take the prefix (an action that boots an emulator) uses a held slot:
+
+```yaml
+- run: gq hold >> "$GITHUB_ENV"   # waits for a slot; the job's next `gq run` calls use the same one
+- uses: reactivecircus/android-emulator-runner@v2
+- if: always()
+  run: gq release
+```
+
+The ticket belongs to the `Runner.Worker`: without `gq release`, the slot is freed when the job ends or dies.
+`gq release` frees only a slot of `gq hold`, never the one of a `gq run`. It works only in a runner job, on macOS or
+Linux.
 
 ## Remote builds (`remote` in `config.json`)
 

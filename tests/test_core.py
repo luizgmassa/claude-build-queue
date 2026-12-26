@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import re
@@ -49,10 +51,20 @@ class Scheduling(unittest.TestCase):
         self.assertEqual(pl.grants, [1, 2])
         self.assertIn("base slots full", core.render(pl.blocked))
 
-    def test_runner_takes_a_slot(self):
+    def test_a_runner_build_without_a_ticket_takes_a_slot(self):
         runner = P(300, 1, "/Users/u/actions-runner/myrepo/bin/Runner.Worker spawnclient")
-        pl = tick(world(runner, *self.gqs(1, 2)), self.waiting(1, 2))
-        self.assertEqual(pl.grants, [1])
+        self.assertEqual(tick(world(runner, *self.gqs(1, 2)), self.waiting(1, 2)).grants, [1, 2])  # a light step
+        build = P(301, 300, "uv run scripts/t.py")
+        self.assertEqual(tick(world(runner, build, *self.gqs(1, 2)), self.waiting(1, 2)).grants, [1])
+
+    def test_an_emulator_outside_a_ticket_takes_a_slot(self):
+        pl = tick(world(*self.gqs(1, 2)), self.waiting(1, 2), devices=1)
+        self.assertEqual((pl.grants, pl.used, pl.counts["devices"]), ([1], 2, 1))
+
+    def test_a_gq_run_from_a_plain_terminal_counts_once(self):
+        gq = P(201, 1, "python3 /u/.local/bin/gq run -- ./gradlew x")
+        pl = tick(world(gq, P(400, 201, CLIENT, BQ_TICKET=1)), [core.Ticket(id=1, pid=201, state="granted", created=0)])
+        self.assertEqual((pl.used, pl.outside), (1, []))
 
     def test_warn_pressure_does_not_block(self):
         granted = [core.Ticket(id=1, pid=201, state="granted", created=0)]
@@ -227,28 +239,103 @@ class RunnerSlot(unittest.TestCase):
                    core.Ticket(id=2, pid=201, state="granted", created=0, dest="mac")]
         self.assertEqual(tick(world(runner, step, job, agent), tickets).grants, [1])
 
-    def test_a_runner_job_without_a_ticket_counts_one(self):
-        runner = P(300, 1, self.RUNNER)
-        self.assertEqual(tick(world(runner)).used, 1)
-        other = P(302, 101, "python3 /u/.local/bin/gq run -- ./gradlew x", CLAUDE_PID=100)  # an agent's, not the job's
-        remote_ticket = core.Ticket(id=1, pid=302, state="granted", created=0, remote=True, dest="vm")
-        self.assertEqual(tick(world(runner, other), [remote_ticket]).used, 1)
+    def test_a_light_step_counts_nothing(self):
+        pl = tick(world(P(300, 1, self.RUNNER), P(301, 300, "/r/externals/node24/bin/node /r/_work/_actions/x/dist/index.js")))
+        self.assertEqual((pl.used, pl.reserve_gb, pl.counts["runner"]), (0, 0.0, 1))
 
-    def test_two_runner_jobs_count_two_slots_and_two_reserves(self):
-        one, two = P(300, 1, self.RUNNER), P(310, 1, self.RUNNER)
-        one_job = tick(world(one))
-        both = tick(world(one, two), rss_gb={"w300": 1.0, "w310": 1.0})
-        self.assertEqual((one_job.used, both.used), (1, 2))
-        self.assertEqual((one_job.counts["runner"], both.counts["runner"]), (1, 2))
-        self.assertGreater(both.reserve_gb, one_job.reserve_gb)
+    def test_each_heavy_step_without_a_ticket_counts_one_and_reserves_its_type(self):
+        for cmd in (CLIENT, "xcodebuild test", "uv run scripts/t.py", "node /n/bin/npm-cli.js ci --prefix tools/npm"):
+            procs = world(P(300, 1, self.RUNNER), P(301, 300, "/bin/bash -e step.sh"), P(302, 301, cmd),
+                          P(303, 302, "node /n/bin/npm-cli.js ci"))  # a build inside a build is the same one
+            pl = tick(procs, rss_gb={"p302": 0.0})
+            self.assertEqual((pl.used, pl.outside, pl.kills), (1, [302], []), cmd)
+            self.assertEqual(procs[302].status, core.msg("status.no_slot"))
+            self.assertAlmostEqual(pl.reserve_gb, core.estimate_gb(core.command_type(cmd), {}))
 
-    def test_a_job_with_a_ticket_leaves_the_other_one_counted(self):
-        one, step = P(300, 1, self.RUNNER), P(301, 300, "/bin/bash -e step.sh")
-        gq = P(302, 301, "python3 /u/.local/bin/gq run -- ./gradlew x", GITHUB_ACTIONS="true")
-        two = P(310, 1, self.RUNNER)
-        t = core.Ticket(id=1, pid=302, state="granted", created=0, remote=True, dest="vm")
-        pl = tick(world(one, step, gq, two), [t])
-        self.assertEqual((pl.used, pl.counts["runner"]), (1, 2))  # only job two takes a Mac slot; the ticket is on the VM
+    def test_a_held_slot_covers_every_build_of_the_job(self):
+        procs = world(P(300, 1, self.RUNNER), P(301, 300, "/bin/bash -e step.sh"), P(302, 301, CLIENT),
+                      P(310, 1, self.RUNNER), P(312, 310, CLIENT))
+        held = core.Ticket(id=1, pid=300, state="granted", created=0, dest="mac")
+        pl = tick(procs, [held])
+        self.assertEqual((pl.used, pl.outside), (2, [312]))  # the ticket, and the other job's build
+        del procs[300]
+        self.assertEqual(tick(procs, [held]).reaps, [(1, "owner process gone")])  # it ends with the job
+
+    def test_a_device_named_by_a_ticket_or_started_by_it_is_in_the_ticket(self):
+        udid = "71CCFDE2-212F-4BB4-9E30-40207E8A8A5C"
+        procs = world(P(300, 1, "launchd_sim /x"), P(400, 101, f"xcodebuild test -destination id={udid}"),
+                      P(401, 101, "simctl spawn 'iPhone 16 Pro' x"))
+        self.assertTrue(core.device_in_ticket(300, [udid, "iPhone 16"], {400}, procs))
+        self.assertFalse(core.device_in_ticket(300, [udid, "iPhone 16"], {401}, procs))  # another device
+        self.assertFalse(core.device_in_ticket(300, [""], {400}, procs))  # a device without a readable name
+        self.assertTrue(core.device_in_ticket(300, [""], {300}, procs))
+
+
+class Hold(unittest.TestCase):
+    """`gq hold` keeps one slot over several steps of a runner job; `gq release` frees that ticket only."""
+
+    @contextlib.contextmanager
+    def gq(self, replies, env=None, worker=300):
+        from unittest import mock
+        from bq import gq
+        calls, out = [], io.StringIO()
+
+        def call(path, body=None, timeout=40):
+            calls.append((path, body))
+            return replies[path.split("?")[0]]
+        env = {k: v for k, v in os.environ.items() if k != "BQ_TICKET"} | (env or {})
+        with mock.patch.object(gq, "call", call), mock.patch.object(gq, "job_worker", return_value=worker), \
+                mock.patch.object(gq.signal, "signal"), mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            yield gq, calls, out
+
+    @unittest.skipIf(os.name == "nt", "gq hold is not for Windows")
+    def test_hold_queues_for_the_job_and_prints_the_ticket(self):
+        with self.gq({"/api/enqueue": {"id": 7}, "/api/wait": {"state": "granted", "dest": "mac"}}) as (gq, calls, out):
+            gq.main(["hold"])
+        self.assertEqual((calls[0][1]["pid"], calls[0][1]["cmd"]), (300, core.HOLD))
+        self.assertEqual(gq.HOLD, core.HOLD)
+        self.assertEqual(out.getvalue(), "BQ_TICKET=7\n")
+
+    def test_a_server_tick_counts_a_loose_emulator_and_not_the_one_of_a_held_slot(self):
+        from unittest import mock
+        from bq import server
+        worker = P(300, 1, "/r/bin/Runner.Worker spawnclient 1 2")
+        emulator = "/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -avd "
+        procs = world(worker, P(301, 300, emulator + "ci"), P(400, 1, emulator + "mine"))
+        mem = {"total_gb": 24, "free_pct": 90, "pressure": 1, "swap_used_gb": 0.0, "swap_total_gb": 0.0}
+        q = server.Queue()
+        self.addCleanup(q.db.close)
+        tid = q.enqueue({"pid": 300, "cwd": "", "cmd": core.HOLD})["id"]
+        self.addCleanup(q.finish, tid, "released")
+        with mock.patch.multiple(server.system, snapshot_procs=lambda: procs, tcp_links=lambda _p: ({}, []),
+                                 memory=lambda: mem, cpu_total=lambda: 0.0, cwd_of=lambda _pid: ""):
+            q.tick()
+            self.assertEqual((q.status(tid)["state"], q.view["used"]), ("granted", 3))  # both devices, then the ticket
+            q.tick()
+        self.assertEqual((q.view["used"], q.view["counts"]["devices"]), (2, 1))  # the job's own is in its ticket now
+
+    def test_the_job_is_the_nearest_runner_worker_above(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from bq import gq
+        rows = {30: "  20 /bin/bash -e /r/_work/_temp/s.sh\n", 20: "  10 /r/bin/Runner.Worker spawnclient 1 2\n", 40: "1 zsh\n"}
+        with mock.patch.object(gq.subprocess, "run", lambda cmd, **_kw: SimpleNamespace(stdout=rows.get(int(cmd[-1]), ""))):
+            for parent, worker in ((30, 20), (40, None), (99, None)):
+                with mock.patch.object(gq.os, "getppid", return_value=parent):
+                    self.assertEqual(gq.job_worker(), worker)
+
+    def test_hold_outside_a_job_is_refused(self):
+        with self.gq({}, worker=None) as (gq, calls, _out), self.assertRaises(SystemExit):
+            gq.main(["hold"])
+        self.assertEqual(calls, [])
+
+    def test_release_frees_a_held_ticket_and_never_a_running_build(self):
+        for cmd, freed in ((core.HOLD, True), ("./gradlew check", False)):
+            replies = {"/api/ticket": {"state": "granted", "cmd": cmd}, "/api/release": {"ok": True}}
+            with self.gq(replies, {"BQ_TICKET": "7"}) as (gq, calls, _out):
+                gq.main(["release"])
+            self.assertEqual("/api/release" in [c[0] for c in calls], freed, cmd)
 
 
 class Cleanup(unittest.TestCase):
@@ -290,7 +377,7 @@ class Cleanup(unittest.TestCase):
             pl = tick(procs)
         self.assertEqual(pl.kills, [])
         self.assertEqual(pl.counts["nonagent"], 1)
-        self.assertEqual(pl.outside, [501])  # the runner has its own card, so it is not an outside build
+        self.assertEqual(pl.outside, [501, 500, 503])  # none has a ticket: each takes a slot
         self.assertEqual((procs[502].owner, procs[503].owner), ("protected", "runner"))
 
     def test_orphan_of_dead_agent_is_killed(self):
@@ -455,16 +542,16 @@ class ExtraSlots(unittest.TestCase):
         self.assertIn("19.0 GB available − 6.0 GB reserved for running peaks − 8.0 GB", core.render(pl.blocked))
         self.assertEqual(self.run_tick([1, 2], [3], avail=19, est=8, rss={"t1": 9.0, "t2": 8.0}).grants, [3])
 
-    def test_runner_and_builds_without_a_ticket_reserve_their_type_estimate(self):
-        runner = P(300, 1, "/Users/u/actions-runner/myrepo/bin/Runner.Worker spawnclient")
+    def test_builds_without_a_ticket_reserve_their_type_estimate(self):
+        runner = P(300, 1, CLIENT, GITHUB_ACTIONS="true")
         loose = P(400, 1, "/jdk/bin/java -Xmx64m -Dorg.gradle.appname=gradlew -classpath /w/gradle/wrapper/"
                           "gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain :shared:testAndroidHostTest")
-        rss = {"t1": 8.0, "runner": 1.0, "p400": 2.0}
+        rss = {"t1": 8.0, "p300": 1.0, "p400": 2.0}
         pl = self.run_tick([1], [3], avail=40, est=8, extra=[runner, loose], rss=rss)
         self.assertEqual(pl.counts["nonagent"], 1)
         self.assertIn(f"{core.DEFAULT_GB['gradle-check'] - 1 + core.DEFAULT_GB['gradle-test'] - 2:.1f} GB reserved",
                       core.render(pl.extra))
-        pl = self.run_tick([1], [3], avail=30, est=8, extra=[runner], rss={"t1": 8.0, "runner": 1.0},
+        pl = self.run_tick([1], [3], avail=30, est=8, extra=[runner], rss={"t1": 8.0, "p300": 1.0},
                            peaks={"gradle-check": [20.0]})  # the runner's reserve follows the learned estimate
         self.assertIn("19.0 GB reserved", core.render(pl.blocked))
 
@@ -575,22 +662,17 @@ def scan_until(wanted, timeout=10):
 
 @unittest.skipIf(os.name == "nt", "bash exec -a cannot rename a process on Windows")
 class RealRunnerProcesses(unittest.TestCase):
-    """Two real processes named like runner jobs, through the server's process scan: each gets its own slot and reserve."""
+    """Two real processes named like runner jobs, through the server's process scan: two jobs, and no slot by themselves."""
 
-    def test_two_runner_workers_count_two_slots_and_two_w_pid_reserves(self):
-        from bq import server
+    def test_two_runner_workers_are_two_jobs_and_take_no_slot(self):
         wanted = start_fake_runner_workers(self, 2)
         scanned = scan_until(wanted)
         procs = world(*[scanned[pid] for pid in wanted])
         core.classify(procs)  # sets each process's kind, as the server's tick does right after the scan
         workers = {p.pid for p in procs.values() if p.kind == "runner_worker"}
         self.assertEqual(workers, wanted)
-        trees = {f"w{w}": server.tree_pids({w}, procs, {}, {}) for w in workers}
-        rss = {k: server.rss_gb(v, procs) for k, v in trees.items()}
-        self.assertEqual(set(rss), {f"w{pid}" for pid in wanted})
-        pl = tick(procs, rss_gb=rss)
-        self.assertEqual((pl.used, pl.counts["runner"]), (2, 2))
-        self.assertGreater(pl.reserve_gb, tick(world(*[scanned[min(wanted)]]), rss_gb={f"w{min(wanted)}": 0.0}).reserve_gb)
+        pl = tick(procs)
+        self.assertEqual((pl.used, pl.counts["runner"]), (0, 2))
 
 
 class TicketMemory(unittest.TestCase):
@@ -628,7 +710,7 @@ class TicketMemory(unittest.TestCase):
         self.assertEqual(loads["outside"]["n"], 1)
         self.assertEqual(loads["outside"]["builds"],
                          [{"pid": 400, "project": "repo-wt", "ctype": core.command_type(CLIENT),
-                           "cwd": str(wt / "backend"), "cmd": CLIENT, "granted": 0.0, "status": "",
+                           "cwd": str(wt / "backend"), "cmd": CLIENT, "granted": 0.0, "status": "", "runner_name": None,
                            "rss_gb": 0.0, "cpu_pct": 0.0}])
 
     def test_detail_dialog_tree_counts_the_daemons_serving_the_build_like_the_table(self):
@@ -1050,9 +1132,9 @@ class Settings(unittest.TestCase):
     def test_validate_reports_every_bad_value_and_cross_checks_max_against_base(self):
         s = self.settings
         clean, errors = s.validate({"base_slots": 4, "max": 3, "port": 80, "tick_s": True, "enforce": "yes",
-                                    "runner_ctype": "nope", "block_pressure": 3, "protected_paths": ["ok", " "],
+                                    "block_pressure": 3, "protected_paths": ["ok", " "],
                                     "default_gb": {"nope": 1}, "bogus": 1})
-        self.assertEqual(set(errors), {"max", "port", "tick_s", "enforce", "runner_ctype", "block_pressure",
+        self.assertEqual(set(errors), {"max", "port", "tick_s", "enforce", "block_pressure",
                                        "protected_paths", "default_gb", "bogus"})
         self.assertEqual(errors["max"], core.msg("config.max_below_base", base=4))
         self.assertEqual(errors["port"], core.msg("config.range", min=1024, max=65535))
