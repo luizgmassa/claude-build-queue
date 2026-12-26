@@ -2,6 +2,8 @@
 """gq: run a Gradle/JVM command only while holding a machine-wide build slot.
 
   gq run -- ./gradlew :shared:check     wait in FIFO order, run, release the slot on exit
+  gq hold >> "$GITHUB_ENV"              GitHub runner job only: wait for a slot and keep it over the next steps
+  gq release                            free the slot `gq hold` took (the end of the job frees it too)
   gq status                             show slots and queue
   gq enforce on|off                     turn the automatic cleanup kills on or off
   gq config max N|off                   cap the slots at N (at least 2), or no cap (default)
@@ -25,6 +27,7 @@ from bq import remote, settings  # noqa: E402  (standard library only, like gq i
 SETTINGS = settings.load()
 URL = os.environ.get("BQ_URL", f"http://127.0.0.1:{SETTINGS['port']}")
 CONFIG = settings.CONFIG
+HOLD = "gq hold"  # same text as core.HOLD
 UNREACHABLE_LIMIT_S = SETTINGS["unreachable_limit_s"]
 EX_TEMPFAIL = 75
 BASE_SLOTS = SETTINGS["base_slots"]
@@ -73,16 +76,21 @@ def windows_program(cmd):
     return [shutil.which(name) or name] + cmd[1:]
 
 
-def run_nested(cmd):
-    """A call inside a granted run takes the same slot, with no new ticket; returns only when the parent is not granted."""
+def parent_ticket():
+    """The granted ticket this process runs under, with its id; None without one."""
     parent = os.environ.get("BQ_TICKET", "")
     if not parent.isdigit():
-        return
+        return None
     try:
-        granted = call(f"/api/ticket?id={parent}", timeout=5).get("state") == "granted"
+        st = call(f"/api/ticket?id={parent}", timeout=5)
     except (urllib.error.URLError, OSError, ValueError):
-        granted = False
-    if not granted:
+        return None
+    return {**st, "id": int(parent)} if st.get("state") == "granted" else None
+
+
+def run_nested(cmd):
+    """A call inside a granted run takes the same slot, with no new ticket; returns only when the parent is not granted."""
+    if not parent_ticket():
         return
     if os.name == "nt":  # Windows exec spawns and exits at once, so the caller would stop waiting
         sys.exit(subprocess.call(cmd))
@@ -106,6 +114,69 @@ def run_on_vm(j, tid, release, arm):
         reason = "ssh"
     arm()  # execute left the default actions in place when ssh did not start
     call_retrying("/api/remote", {"id": tid, "phase": "failed", "reason": reason})
+
+
+def wait_grant(tid, started):
+    """Waits in line, saying each change of place; returns the ticket's status once granted."""
+    last = None
+    while True:
+        st = call_retrying(f"/api/wait?id={tid}&timeout=25")
+        if st["state"] == "granted":
+            return st
+        if st["state"] != "waiting":
+            say(f"ticket #{tid} ended before getting a slot: {st.get('reason')}")
+            sys.exit(EX_TEMPFAIL)
+        msg = f"ticket #{tid}: position {st['position']} of {st['waiting']} waiting; {st.get('blocked') or 'next'}"
+        if msg != last:
+            say(msg + f" ({int(time.time() - started)}s)")
+            last = msg
+
+
+def job_worker():
+    """Pid of the Runner.Worker whose GitHub job runs this process, or None outside a job."""
+    pid = os.getppid()
+    while pid > 1:
+        row = subprocess.run(["ps", "-o", "ppid=,command=", "-p", str(pid)], capture_output=True, text=True).stdout.split(None, 1)
+        if len(row) < 2:
+            return None
+        if "Runner.Worker" in row[1]:
+            return pid
+        pid = int(row[0])
+    return None
+
+
+def hold():
+    """Takes a ticket owned by the runner job, not by this process: it survives this step and dies with the job."""
+    parent = parent_ticket()
+    if parent:
+        return print(f"BQ_TICKET={parent['id']}")
+    worker = None if os.name == "nt" else job_worker()
+    if worker is None:
+        sys.exit("gq hold works only in a step of a GitHub runner job, on macOS or Linux")
+    tid = call_retrying("/api/enqueue", {"pid": worker, "cwd": os.getcwd(), "cmd": HOLD, **agent_identity()})["id"]
+
+    def abort(signum, _frame):  # the job outlives a cancelled step, so nothing would reap this ticket before its end
+        try:
+            call("/api/release", {"id": tid, "exit_code": 128 + signum}, timeout=5)
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+        sys.exit(128 + signum)
+
+    for s in SIGNALS:
+        signal.signal(s, abort)
+    started = time.time()
+    wait_grant(tid, started)
+    say(f"ticket #{tid}: slot held after {int(time.time() - started)}s, until `gq release` or the end of the job")
+    print(f"BQ_TICKET={tid}")
+
+
+def release_hold():
+    """Frees only a `gq hold` ticket: inside a `gq run` it would hand over the slot of a build still running."""
+    parent = parent_ticket()
+    if not parent or parent.get("cmd") != HOLD:
+        return say("no slot held by `gq hold` here")
+    call_retrying("/api/release", {"id": parent["id"], "exit_code": 0})
+    say(f"ticket #{parent['id']}: slot released")
 
 
 def run(cmd):
@@ -136,22 +207,14 @@ def run(cmd):
             signal.signal(s, abort)
 
     arm()
-    last, started = None, time.time()
+    started = time.time()
     while True:
-        st = call_retrying(f"/api/wait?id={tid}&timeout=25")
-        if st["state"] == "granted" and st.get("dest") == "vm" and job is not None:
+        st = wait_grant(tid, started)
+        if st.get("dest") == "vm" and job is not None:
             say(f"ticket #{tid}: slot granted on the build machine after {int(time.time() - started)}s")
             run_on_vm(job, tid, release, arm)
             continue  # back to waiting, in the same place
-        if st["state"] == "granted":
-            break
-        if st["state"] != "waiting":
-            say(f"ticket #{tid} ended before getting a slot: {st.get('reason')}")
-            sys.exit(EX_TEMPFAIL)
-        msg = f"ticket #{tid}: position {st['position']} of {st['waiting']} waiting; {st.get('blocked') or 'next'}"
-        if msg != last:
-            say(msg + f" ({int(time.time() - started)}s)")
-            last = msg
+        break
     say(f"ticket #{tid}: slot granted after {int(time.time() - started)}s; running")
 
     try:
@@ -259,6 +322,10 @@ def main(argv):
             cmd = cmd[1:]
         if cmd:
             return run(cmd)
+    elif argv == ["hold"]:
+        return hold()
+    elif argv == ["release"]:
+        return release_hold()
     elif argv[:1] == ["status"]:
         return status()
     elif argv[:1] == ["enforce"] and argv[1:2] in (["on"], ["off"]):

@@ -22,14 +22,13 @@ CTYPES = tuple(DEFAULT_GB)
 
 # key -> (group, default, kind, low, high). The page builds its advanced form from this table, in this order.
 SPEC = {
-    "base_slots": ("queue", 2, "int", 1, 16),  # runner included: these never wait on a memory check
+    "base_slots": ("queue", 2, "int", 1, 16),  # these never wait on a memory check
     "max": ("queue", None, "int_or_off", 1, 64),  # off = no ceiling; at least base_slots
     "headroom_gb": ("queue", 6.0, "float", 0.0, 512.0),  # left after peak reserves and the next estimate
     "extra_gap_s": ("queue", 30, "int", 0, 3600),  # a new build needs time to show its memory
     "swap_growth_gb": ("queue", 0.5, "float", 0.05, 64.0),  # growth within swap_window_s that stops extras
     "swap_window_s": ("queue", 60, "int", 10, 3600),
     "peak_history": ("queue", 5, "int", 1, 100),  # estimate = largest of the last N peaks of the type
-    "runner_ctype": ("queue", "gradle-check", "ctype", None, None),  # the runner's reserve uses this estimate
     "call_window_s": ("queue", 60, "int", 5, 3600),  # a `gq run` reaches the server this soon after the hook
     "block_pressure": ("memory", 4, "choice", (2, 4), None),  # macOS kernel level that blocks: 2 warn, 4 critical
     "psi_critical_pct": ("memory", 10.0, "float", 0.1, 100.0),  # Linux PSI full avg10
@@ -87,10 +86,6 @@ def _check_int_or_off(value, spec, base):
     return n, None
 
 
-def _check_ctype(value, _spec, _base):
-    return (value, None) if value in CTYPES else (None, _err("config.choice"))
-
-
 def _check_choice(value, spec, _base):
     ok = value in spec[3] and not isinstance(value, bool)
     return (value, None) if ok else (None, _err("config.choice"))
@@ -118,7 +113,7 @@ def _check_gb_table(value, spec, _base):
 
 
 CHECKS = {"bool": _check_bool, "int": _check_number, "float": _check_number, "int_or_off": _check_int_or_off,
-          "ctype": _check_ctype, "choice": _check_choice, "list": _check_list, "gb_table": _check_gb_table}
+          "choice": _check_choice, "list": _check_list, "gb_table": _check_gb_table}
 
 
 def check(key, value, base_slots=None):

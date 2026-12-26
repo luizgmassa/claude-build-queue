@@ -17,9 +17,13 @@ seletor. Linhas de comando e IDs de sessão estão mascarados nestes prints.
 
 Os números abaixo são os padrões; cada um deles é uma configuração (veja [Configurações](#configurações)).
 
-- **2 vagas**, contando o runner self-hosted do GitHub (cada `Runner.Worker` vivo = 1 vaga e 1 reserva de memória própria, então dois runners no mesmo Mac contam 2, a menos que o job dele tenha ticket: aí só o ticket conta, e
-  conta 0 no Mac se o ticket estiver na máquina de build). O `gq status` mostra `runner=<jobs>` ou `idle`. O runner nunca
-  espera: se chega com 2 builds locais rodando, fica 3 até um terminar, e ninguém novo entra.
+- **2 vagas**, divididas entre agentes, runners self-hosted do GitHub, builds fora de agente e emuladores. Um job do
+  runner não ocupa vaga por si: cada passo pesado espera na fila com `gq run` (veja [Runners do GitHub](#runners-do-github)).
+  Um passo pesado escrito sem `gq` começa na hora, mas ocupa vaga, reserva a memória do seu tipo e aparece como
+  `SEM VAGA` na página. O `gq status` mostra `runner=<jobs>` ou `idle`.
+- **Emuladores e simuladores**: cada emulador Android ou simulador iOS ligado fora de um ticket ocupa uma vaga, então
+  um aberto deixa uma vaga base livre. O que o build de um ticket ligou, ou cita numa linha de comando, conta só como
+  aquele ticket.
 - **FIFO estrito**: só o primeiro da fila pode entrar.
 - **Sem teto fixo**: as 2 primeiras vagas entram livres. Cada build acima delas entra um por vez, e só se:
   a pressão de memória não está crítica; o swap não cresceu 0,5 GB ou mais nos últimos 60 s; passaram 30 s
@@ -32,8 +36,8 @@ Os números abaixo são os padrões; cada um deles é uma configuração (veja [
   execução desse build, as últimas do mesmo repo e tipo de comando) reserva, no lugar da estimativa, a média do maior consumo que cada uma das suas 3 últimas execuções
   ainda teve daquele segundo em diante, menos o atual: passado o último pico, a reserva cai e a fila anda. Uma
   execução que já tinha terminado naquele segundo conta 0. Guardam a curva os tickets que saem com exit 0 e
-  os builds sem ticket, desde que medidos desde o início. Reservam os builds da fila, o runner (pela estimativa de `gradle-check`) e
-  os builds sem ticket (build de agente sem vaga, build fora de agente, pelo tipo de comando). Quando um
+  os builds sem ticket, desde que medidos desde o início. Reservam os builds da fila e
+  os builds sem ticket (de agente, de passo do runner, fora dos dois, pelo tipo de comando); emulador não reserva nada. Quando um
   sinal piora, nada é morto: as entradas extras param até ele passar. `gq config max N` limita as vagas a N
   (no mínimo o número de vagas base); `gq config max off`, o padrão, tira o limite.
 - **Estimativa por tipo de comando** (`gradle-check`, `gradle-backend`, `gradle-ios`, `gradle-test`,
@@ -96,6 +100,23 @@ e todo `gq run` sem `run_in_background`.
 
 `gq status` mostra as vagas, a memória, por que a fila está parada e os tickets abertos; `(ended)` marca o
 ticket cujo agente morreu. `gq`, o gancho e o log do servidor falam inglês; só a página é traduzida.
+
+## Runners do GitHub
+
+Na máquina do runner, prefixe cada passo pesado com `gq run --`: ele espera a vez, pode ir para a máquina de build e
+solta a vaga no fim. O gancho não vê workflows, então nada obriga o prefixo num passo novo.
+
+Um passo que não aceita o prefixo (uma action que liga um emulador) usa uma vaga segurada:
+
+```yaml
+- run: gq hold >> "$GITHUB_ENV"   # espera a vaga; os `gq run` seguintes do job usam a mesma
+- uses: reactivecircus/android-emulator-runner@v2
+- if: always()
+  run: gq release
+```
+
+O ticket pertence ao `Runner.Worker`: sem o `gq release`, a vaga é solta quando o job termina ou morre. O `gq release`
+só solta uma vaga do `gq hold`, nunca a de um `gq run`. Só funciona num job do runner, no macOS ou no Linux.
 
 ## Builds remotas (`remote` no `config.json`)
 

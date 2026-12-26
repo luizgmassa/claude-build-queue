@@ -11,12 +11,11 @@ from dataclasses import dataclass, field
 from bq import settings
 
 SETTINGS = settings.load()  # read once per process: the page's Save & Apply restarts the server
-SLOTS = SETTINGS["base_slots"]  # base slots, runner included: these never wait on a memory check
+SLOTS = SETTINGS["base_slots"]  # base slots: these never wait on a memory check
 HEADROOM_GB = SETTINGS["headroom_gb"]  # available memory left after peak reserves and the next item's estimate
 EXTRA_GAP_S = SETTINGS["extra_gap_s"]  # a new build needs time to show its memory before the next extra entry
 SWAP_GROWTH_GB = SETTINGS["swap_growth_gb"]  # swap growing this much within SWAP_WINDOW_S stops extra entries
 SWAP_WINDOW_S = SETTINGS["swap_window_s"]
-RUNNER_CTYPE = SETTINGS["runner_ctype"]  # the runner's peak reserve uses this command type's estimate
 PEAK_HISTORY = SETTINGS["peak_history"]  # estimate = largest of the last N measured peaks of the same command type
 DEFAULT_GB = SETTINGS["default_gb"]  # starting estimates per command type, before any measurement
 IDLE_GRACE_S = SETTINGS["idle_grace_s"]
@@ -201,8 +200,13 @@ def parent_gone(p, procs):
     return p.ppid <= 1 or parent is None or exe_name(parent.args.split(" ", 1)[0]) in ("launchd", "init", "systemd")
 
 
+HOLD = "gq hold"  # command line of the ticket a runner job holds over several steps
+
+
 def command_type(cmd):
     """Memory class of a queued command line, used to pick its estimate."""
+    if cmd == HOLD:
+        return "hold"
     if os.name == "nt":
         cmd = cmd.replace("\\", "/")  # posix shlex would eat the separators of C:\x\gradlew.bat
     try:
@@ -326,14 +330,17 @@ def classify(procs, protected_pids=()):
             p.owner = "nonagent"
     roots = []
     for p in procs.values():
-        kinds = AGENT_EXEC_KINDS if p.owner == "agent" else NONAGENT_EXEC_KINDS if p.owner == "nonagent" else set()
+        runner = p.owner == "runner"  # no hook guards a workflow step, so its toolchain runs count too
+        kinds = AGENT_EXEC_KINDS | TOOLCHAIN_KINDS if runner else AGENT_EXEC_KINDS if p.owner == "agent" \
+            else NONAGENT_EXEC_KINDS if p.owner == "nonagent" else set()
         if p.kind not in kinds:
             continue
         anc = list(ancestors(p.pid, procs))
         if p.owner == "agent" and started_by_claude_itself(anc):
             continue  # a Stop hook's `uv run` is not a build; killing it fails the hook
-        if any(a.kind in AGENT_EXEC_KINDS | INFRA_KINDS or a.owner in ("runner", "protected") and a.kind != "claude"
-               for a in anc):
+        above = AGENT_EXEC_KINDS | INFRA_KINDS | (TOOLCHAIN_KINDS if runner else set())
+        if any(a.kind in above or a.owner in (("protected",) if runner else ("runner", "protected"))
+               and a.kind != "claude" for a in anc):
             continue
         roots.append(p)
     for r in roots:
@@ -358,13 +365,24 @@ def claude_of(p, procs):
     return next((a.pid for a in ancestors(p.pid, procs) if a.kind == "claude"), None) if p.kind != "claude" else None
 
 
+def device_pattern(names):
+    """Matches a command line naming the device; "iPhone 16" does not match "iPhone 16 Pro"."""
+    return re.compile("|".join(rf"(?<![\w-]){re.escape(n)}(?![\w-]|\s+[\w(])" for n in names), re.I)
+
+
+def device_in_ticket(pid, names, ticketed, procs):
+    """Whether a granted ticket already counts this device: its processes (`ticketed`) started it or name it."""
+    names = [n for n in names if n]
+    return pid in ticketed or bool(names) and any(device_pattern(names).search(procs[x].args) for x in ticketed)
+
+
 def device_user(names, procs, mine):
     """First agent or runner process outside the device (`mine`) whose command line names it by UDID or name
-    (`xcodebuild -destination id=<udid>`, `simctl spawn 'iPhone 16'`); "iPhone 16" does not match "iPhone 16 Pro"."""
+    (`xcodebuild -destination id=<udid>`, `simctl spawn 'iPhone 16'`)."""
     names = [n for n in names if n]
     if not names:
         return None
-    pat = re.compile("|".join(rf"(?<![\w-]){re.escape(n)}(?![\w-]|\s+[\w(])" for n in names), re.I)
+    pat = device_pattern(names)
     return next((p for _pid, p in sorted(procs.items()) if p.pid not in mine and p.owner != "protected"
                  and pat.search(p.args) and (p.owner in ("agent", "runner") or claude_of(p, procs))), None)
 
@@ -395,7 +413,7 @@ class Plan:
     counts: dict = field(default_factory=dict)
     extra: dict | None = None  # message explaining this tick's entry above the base, if any
     reserve_gb: float = 0.0  # memory running builds are still expected to take before their peak
-    outside: list = field(default_factory=list)  # root pids of builds running without a slot (non-agent, no gq)
+    outside: list = field(default_factory=list)  # root pids of builds running without a ticket
 
 
 def swap_growth_gb(samples, now):
@@ -426,14 +444,17 @@ def extra_refusal(*, used, now, last_extra_ts, avail_gb, reserve_gb, est, ceilin
 
 def plan(procs, roots, tickets, *, snapshot_ts, now, pressure, busy_daemons, idle_since, last_grant_ts,
          live_claude_pids, last_extra_ts=None, avail_gb=0.0, estimates=None, ceiling=None, swap_gb=0.0,
-         rss_gb=None, peaks=None, remaining=None, remote=None):
+         rss_gb=None, peaks=None, remaining=None, remote=None, devices=0):
     """One scheduling tick. Pure: the caller applies the result under its lock.
 
     The first SLOTS runs enter freely. Each one above them needs memory for its estimate after the peak
-    reserve of every running build (`rss_gb`: current GB per holder key, "t<ticket id>", "p<root pid>" or
-    "runner"), swap that is not growing, EXTRA_GAP_S since the last extra entry and the configured max.
+    reserve of every running build (`rss_gb`: current GB per holder key, "t<ticket id>" or "p<root pid>"), swap
+    that is not growing, EXTRA_GAP_S since the last extra entry and the configured max.
     A build with past runs of the same repo and command reserves what those runs still reached from its current
     age on (`remaining`, by holder key, see remaining_gb) instead of its type estimate.
+
+    `devices` is how many emulators and simulators run outside every ticket: one slot each. They reserve nothing,
+    because a booted device already shows its memory. A runner job takes no slot by itself, only its builds do.
 
     `remote` ({"slots": n, "available": bool}, None when off) is the build machine. When the Mac is full (the head
     refused for any reason but the gap between extras, or critical pressure), the waiting tickets whose client can run
@@ -469,19 +490,16 @@ def plan(procs, roots, tickets, *, snapshot_ts, now, pressure, busy_daemons, idl
 
     workers = [p for p in procs.values() if p.kind == "runner_worker"]
     out.runner_busy = bool(workers)
-    ticketed = {a.pid for t in live for a in ancestors(t.pid, procs)}  # a job's own ticket counts for it
-    uncounted = [w for w in workers if w.pid not in ticketed]  # one slot and one reserve per runner job
-    nonagent = [r for r in roots if r.owner == "nonagent"]
-    unqueued = []
+    nonagent, unqueued = [], []
     for r in roots:
-        if r.owner != "agent":
-            r.status = msg("status.outside_queue")
-            continue
         if queued(r):
             r.status = msg("status.in_slot")
+        elif r.owner == "nonagent":
+            r.status = msg("status.outside_queue")
+            nonagent.append(r)
         else:
             r.status = msg("status.no_slot")
-            unqueued.append(r)  # not killed: the hook is the enforcement; it still takes a slot
+            unqueued.append(r)  # an agent's or a runner's; not killed, but it still takes a slot
 
     for p in procs.values():
         if p.owner != "agent":
@@ -516,17 +534,15 @@ def plan(procs, roots, tickets, *, snapshot_ts, now, pressure, busy_daemons, idl
         out.kills.append((p.pid, msg("kill.idle_daemon")))
         killed_daemon = True
 
-    out.used = len(uncounted) + local_active
+    out.used = devices + local_active
     default = ("other", DEFAULT_GB["other"])
     runs = [(remaining.get(f"t{t.id}", estimates.get(t.id, default)[1]), rss_gb.get(f"t{t.id}", 0.0)) for t in mac_granted]
     runs += [(remaining.get(f"p{r.pid}", estimate_gb(command_type(r.args), peaks)), rss_gb.get(f"p{r.pid}", 0.0))
              for r in nonagent + unqueued]
-    for w in uncounted:  # the server measures each job as `w<pid>`; a lone `runner` figure covers a single job
-        runs.append((estimate_gb(RUNNER_CTYPE, peaks), rss_gb.get(f"w{w.pid}", rss_gb.get("runner", 0.0) / len(uncounted))))
     reserve = peak_reserve_gb(runs)
     out.outside = [r.pid for r in nonagent + unqueued]
     out.counts = {"granted": len(granted), "nonagent": len(nonagent), "unqueued": len(unqueued),
-                  "runner": len(workers), "local_active": local_active}
+                  "runner": len(workers), "devices": devices, "local_active": local_active}
     waiting = sorted((t for t in live if t.state == "waiting"), key=lambda t: t.id)
     used = out.used
     full_at = None  # index of the first waiting ticket the Mac cannot take

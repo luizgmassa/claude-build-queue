@@ -199,26 +199,35 @@ def sim_info(device_dir, lstart):  # lstart keys the cache, so a renamed device 
         return "", ""
 
 
+def device_names(p):
+    """(name, every name a command line can use for it, text of its row) of one emulator or simulator."""
+    if p.kind == "android_emulator":
+        name = core.AVD.search(p.args).group(1)
+        return name, [name], p.args
+    m = core.SIM_DEVICE.search(p.args)
+    name, runtime = sim_info(m.group(1), p.lstart) if m else ("", "")
+    return name, [m.group(2), name] if m else [name], " · ".join(x for x in (name, runtime, m and m.group(2)) if x)
+
+
+def job_runner(p, procs):
+    """Registered name of the runner whose job runs p ("" when unknown); None for a process that is not a runner's."""
+    if p.owner != "runner":
+        return None
+    worker = next((a for a in (p, *core.ancestors(p.pid, procs)) if a.kind == "runner_worker"), None)
+    return worker_name(worker) if worker else ""
+
+
 def device_row(p, procs):
     """The Running table's row of one emulator or simulator: its name, its memory and CPU, and who uses it — the
     agent or runner that started it (the env it inherited), else the one naming it in a command line."""
     tree = {p.pid, *core.descendants(p.pid, procs)}
-    if p.kind == "android_emulator":
-        name = core.AVD.search(p.args).group(1)
-        names, cmd = [name], p.args
-    else:
-        m = core.SIM_DEVICE.search(p.args)
-        name, runtime = sim_info(m.group(1), p.lstart) if m else ("", "")
-        names = [m.group(2), name] if m else [name]
-        cmd = " · ".join(x for x in (name, runtime, m and m.group(2)) if x)
+    name, names, cmd = device_names(p)
     user = p if p.owner in ("agent", "runner") else core.device_user(names, procs, tree)
     cwd = root_cwd(user.pid, user.lstart) if user else ""
-    worker = None if not user or user.owner != "runner" else user if user.kind == "runner_worker" \
-        else next((a for a in core.ancestors(user.pid, procs) if a.kind == "runner_worker"), None)
     return {"pid": p.pid, "device": "android" if p.kind == "android_emulator" else "ios", "name": name,
             "ctype": p.kind.replace("_", "-"), "project": project_of(cwd), "cwd": cwd, "cmd": cmd,
             "granted": p.started, "claude_pid": core.claude_of(user, procs) if user and user.owner != "runner" else None,
-            "runner_name": (worker_name(worker) if worker else "") if user and user.owner == "runner" else None,
+            "runner_name": job_runner(user, procs) if user else None,
             "rss_gb": round(rss_gb(tree, procs), 1), "cpu_pct": round(cpu_pct(tree, procs), 1)}
 
 
@@ -243,6 +252,7 @@ def outside_and_runner(outside_roots, trees, procs, total_gb, jobs):
         r, tree = procs[pid], trees[f"p{pid}"]
         builds.append({"pid": pid, "project": root_project(pid, r.lstart), "ctype": core.command_type(r.args),
                        "cwd": root_cwd(pid, r.lstart), "cmd": r.args, "granted": r.started, "status": r.status,
+                       "runner_name": job_runner(r, procs),
                        "rss_gb": round(rss_gb(tree, procs), 1), "cpu_pct": round(cpu_pct(tree, procs), 1)})
     return {"outside": {**load(outside, procs, total_gb), "n": len(outside_roots), "builds": builds},
             "runner": load(trees["runner"], procs, total_gb),
@@ -512,7 +522,6 @@ class Queue:
         trees = {f"p{r.pid}": tree_pids({r.pid}, procs, serving, kotlin_of) for r in roots}
         workers = {p.pid for p in procs.values() if p.kind == "runner_worker"}
         trees["runner"] = tree_pids(workers, procs, serving, kotlin_of)
-        trees.update({f"w{w}": tree_pids({w}, procs, serving, kotlin_of) for w in workers})
         devices = core.device_roots(procs)
         on_device = {x for d in devices for x in (d.pid, *core.descendants(d.pid, procs))}
         jobs = {w: tree_pids({w}, procs, serving, kotlin_of) - on_device for w in workers}  # an emulator has its own row
@@ -526,6 +535,9 @@ class Queue:
         with self.lock:
             tickets = self.active_tickets()
             rss.update(self.measure_tickets(tickets, procs, (serving, kotlin_of)))
+            ticketed = set().union(*(ticket_pids(t.pid, t.id, procs, serving, kotlin_of)
+                                     for t in tickets if t.state == "granted" and t.pid in procs))
+            loose = [d for d in devices if not core.device_in_ticket(d.pid, device_names(d)[1], ticketed, procs)]
             avail = mem["total_gb"] * mem["free_pct"] / 100
             peaks = self.peaks()
             remaining = self.track_all(tickets, roots, procs, rss, now)
@@ -534,13 +546,12 @@ class Queue:
                            live_claude_pids=live_claude, last_extra_ts=self.last_extra, avail_gb=avail,
                            estimates=self.estimates(peaks), ceiling=ceiling, swap_gb=swap_gb, rss_gb=rss,
                            peaks=peaks, remaining={k: gb for k, gb in remaining.items() if gb is not None},
-                           remote=self.remote_view(now))
+                           remote=self.remote_view(now), devices=len(loose))
             self.end_outside(pl.outside, roots, procs)
             self.loads = outside_and_runner(pl.outside, trees, procs, mem["total_gb"], jobs)
             self.runner_peak = {r["pid"]: max(r["rss_gb"], self.runner_peak.get(r["pid"], 0.0))
                                 for r in self.loads["runners"]}
-            for r in self.loads["runners"]:  # the queue reserves the runner_ctype estimate for the runner
-                r["estimate_gb"] = round(core.estimate_gb(core.RUNNER_CTYPE, peaks), 1)
+            for r in self.loads["runners"]:
                 r["peak_gb"] = self.runner_peak[r["pid"]]
             self.loads["devices"] = [device_row(d, procs) for d in devices]
             peak = {(d["pid"], d["granted"]): d["rss_gb"] for d in self.loads["devices"]}
@@ -606,7 +617,7 @@ class Queue:
                 out[key] = self.track(key, build, None, now - t.granted, rss[key])
         for r in roots:  # the plan reads only the roots outside the queue, known after it runs: sample them all
             key = f"p{r.pid}"
-            if r.owner in ("agent", "nonagent") and key in rss:
+            if key in rss:
                 build = (repo_of(root_cwd(r.pid, r.lstart)), core.build_key(r.args), core.command_type(r.args))
                 out[key] = self.track(key, build, r.lstart, now - r.started, rss[key])
         return out
@@ -843,12 +854,12 @@ class Queue:
         return {"id": tid}
 
     def status(self, tid):
-        row = self.db.execute("select state, end_reason, dest from tickets where id=?", (tid,)).fetchone()
+        row = self.db.execute("select state, end_reason, dest, cmd from tickets where id=?", (tid,)).fetchone()
         if not row:
             return {"state": "unknown"}
         ahead = self.db.execute("select count(*) from tickets where state='waiting' and id<?", (tid,)).fetchone()
         waiting = self.db.execute("select count(*) from tickets where state='waiting'").fetchone()
-        return {"state": row[0], "reason": row[1], "dest": row[2], "position": ahead[0] + 1, "waiting": waiting[0],
+        return {"state": row[0], "reason": row[1], "dest": row[2], "cmd": row[3], "position": ahead[0] + 1, "waiting": waiting[0],
                 "blocked": core.render(self.blocked)}  # English text: gq prints it
 
     def wait(self, tid, timeout):
